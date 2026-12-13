@@ -88,7 +88,7 @@ jobs:
         if: steps.published.outputs.published != 'true'
         uses: pnpm/action-setup@v4
         with:
-          version: 9.15.9
+          version: 10.28.2
 
       # setup-node 的 registry-url 告知 npm 向哪个 registry 换 Trusted Publishing 临时凭证。
       # node-version 与本地 node -v 锁死同一版本。它同时满足 npm 官方 Trusted Publishing 的下限：捆绑 npm 需大于等于 11.5.1，否则 npm CLI 无法做 OIDC 自动换权，会回退用失效 token 导致 PUT 404 is not in registry。
