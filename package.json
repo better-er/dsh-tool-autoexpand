@@ -31,7 +31,8 @@
       "default": "./lib/client.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg"
   },
   "scripts": {
     "build": "tsc -b && tsdown",
@@ -54,7 +55,8 @@
     "lib/client.js",
     "lib/index.d.ts",
     "cordis.patch.yml",
-    "docs/"
+    "docs/",
+    "icon.svg"
   ],
   "license": "MIT",
   "engines": {
