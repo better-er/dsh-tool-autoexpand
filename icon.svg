@@ -1,0 +1,18 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="tool-autoexpand-header" x1="7" y1="8" x2="29" y2="16" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#69B9FF" />
+      <stop offset="1" stop-color="#324DE2" />
+    </linearGradient>
+    <linearGradient id="tool-autoexpand-body" x1="7" y1="16" x2="29" y2="28" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#6AECB6" />
+      <stop offset="1" stop-color="#37A6B1" />
+    </linearGradient>
+  </defs>
+  <rect x="7" y="14.5" width="22" height="13.5" rx="3.8" fill="url(#tool-autoexpand-body)" />
+  <rect x="11" y="19.2" width="14" height="2" rx="1" fill="#FFFFFF" />
+  <rect x="11" y="23" width="9" height="2" rx="1" fill="#FFFFFF" fill-opacity="0.78" />
+  <rect x="7" y="8" width="22" height="8.6" rx="3.5" fill="url(#tool-autoexpand-header)" />
+  <rect x="11" y="11.3" width="9.5" height="2" rx="1" fill="#FFFFFF" fill-opacity="0.92" />
+  <path d="M22.5 11.4 24.4 13.3l1.9-1.9" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+</svg>
