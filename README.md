@@ -94,8 +94,8 @@ pnpm build       # tsc -b && tsdown，产出 lib/index.js 与 lib/client.js
 - 构建用 tsdown，client 产物仍是 `window.__ModuleLoader__.load({ id, factory })` 的注册式模块，`react` 等平台模块保持外部依赖。
 - `prepare` 只跑 tsdown、不做类型检查，因此从 GitHub 安装时能自包含构建出 `lib/`。
 
-## License
+## 许可
 
-[MIT](./LICENSE)
+本项目采用 [MITNC-1.0](./LICENSE)，允许修改、分发和商用。授权范围不包括 Anthropic 及第 2 条列明的其他主体。 [NOTICE](./NOTICE) 列出的第三方贡献沿用原 MIT 许可。
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
