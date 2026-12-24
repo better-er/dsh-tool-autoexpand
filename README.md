@@ -27,7 +27,7 @@ DeepSeek Harness 的工具调用，默认和 CloseAI 一样是**收着**的—�
 ## 功能
 
 - 侧栏底部开关卡，采用**四态逻辑 + 三态 UI**：逻辑上在「0 不干预 → 1 展开 → 2 不干预 → 3 折叠」四档间循环，界面上只呈现「不干预 / 展开 / 折叠」三种外观，其中两个「不干预」档显示为同一种样子，点击一次切换一档。
-  - **展开**：自动展开新渲染的工具调用卡片，并立刻展开页面上已存在的工具卡片。
+  - **展开**会保留全部聊天行。一次出现超过 20 个开关时，聊天区里靠近视口的工具卡先展开，滚动时提前约 900 像素展开后续卡片。少量新增工具按帧合并展开，手动收起的卡片保持收起。页面内查找能搜到已经展开的工具正文。
   - **不干预**：停止自动处理，新到达的卡片保持默认收着，不主动动已有卡片。
   - **折叠**：立刻折叠页面上所有已展开的工具卡片，并让新到达的卡片保持收着。
 - 只展开或折叠卡片**顶层**折叠行，**不会**误开内部 ReadBlock / TerminalBlock / DiffBlock / SearchBlock 的行数折叠。
@@ -86,6 +86,7 @@ dsh plugin --profile web remove dsh-tool-autoexpand
 pnpm install
 pnpm typecheck   # tsc -b 严格类型检查
 pnpm build       # tsc -b && tsdown，产出 lib/index.js 与 lib/client.js
+pnpm test        # 在本机 Edge 或 Playwright 的 Chromium 中验证切换会话时的自动展开
 ```
 
 - `src/index.ts`：node 半身，空操作的 Cordis 插件。

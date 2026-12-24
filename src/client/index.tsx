@@ -1,12 +1,8 @@
 /**
  * dsh-tool-autoexpand 的浏览器半身。
  *
- * 功能：监听会话里新渲染的工具调用卡片，按侧栏开关设定的模式处理每张卡片的顶层折叠行。
- * ReadBlock/TerminalBlock/DiffBlock/SearchBlock 内部的「… 其余 N 行」行数折叠保持不动。
- * 那些内层折叠是真 <button>，因此跳过所有 <button> 即可保证永不打开第二级折叠。
- * 侧栏底部开关是「四态逻辑 + 三态 UI」：逻辑档位 0不干预/1展开/2不干预/3折叠，点击按
- * (mode+1)%4 循环；其中两个「不干预」档 0 与 2 在界面上显示为同一种样子。
- * 开关状态持久化到 localStorage，存 '0'/'1'/'2'/'3'，并兼容旧版 '0'/'1' 数据。
+ * 按帧合并工具卡的展开操作，保留内部的行数折叠和用户手动收起的卡片。
+ * 侧栏开关依次为不干预、展开、不干预、折叠，档位存入 localStorage。
  *
  * @module dsh-tool-autoexpand/client
  */
@@ -18,13 +14,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 /** 插件名，同时也是配置项 id。 */
 export const name = 'dsh-tool-autoexpand'
 /** 本插件需要的客户端服务。 */
-export const inject = ['slots', 'timer', 'locale']
-
-/** 定时器服务的最小面，用于展开后补几次重试。 */
-interface TimerService {
-  /** 延迟执行一次，返回取消函数。 */
-  timeout(callback: () => void, delayMs: number): () => void
-}
+export const inject = ['slots', 'locale']
 
 /** 开关档位：0 不干预，1 展开，2 不干预，3 折叠。 */
 type Mode = 0 | 1 | 2 | 3
@@ -57,7 +47,7 @@ const COPY: Record<Lang, Copy> = {
     hintAriaLabel: '展开说明',
     modes: {
       0: { pill: '不干预', title: '展开工具调用：不干预', desc: '不做处理' },
-      1: { pill: '　展开', title: '展开工具调用：展开', desc: '全部展开' },
+      1: { pill: '　展开', title: '展开工具调用：展开', desc: '靠近视口自动展开' },
       2: { pill: '不干预', title: '展开工具调用：不干预', desc: '不做处理' },
       3: { pill: '折叠　', title: '展开工具调用：折叠', desc: '全部折叠' },
     },
@@ -69,7 +59,7 @@ const COPY: Record<Lang, Copy> = {
     hintAriaLabel: 'Expansion hint',
     modes: {
       0: { pill: 'Leave', title: 'Expand tool calls: Leave alone', desc: 'No action' },
-      1: { pill: 'Expand', title: 'Expand tool calls: Expand', desc: 'Expand all' },
+      1: { pill: 'Expand', title: 'Expand tool calls: Expand', desc: 'Expand near view' },
       2: { pill: 'Leave', title: 'Expand tool calls: Leave alone', desc: 'No action' },
       3: { pill: 'Collapse', title: 'Expand tool calls: Collapse', desc: 'Collapse all' },
     },
@@ -119,6 +109,9 @@ function hostModeName(ctx: ClientContext): string | null {
 /** localStorage 键名，沿用旧版以便无缝升级。 */
 const STORE_KEY = 'dsh-tool-autoexpand.enabled'
 
+/** 同时覆盖窗口和 DSH 内层的滚动区域。 */
+const VIEW_MARGIN = { rootMargin: '900px 0px', scrollMargin: '900px 0px' }
+
 /** 默认不自动展开的读取类工具名，展开后内容太长会刷屏。 */
 const SKIP_TOOLS = ['read', 'read_remote']
 
@@ -137,6 +130,12 @@ function insideSkippedTool(el: Element): boolean {
 /** 非按钮元素也可能带 disabled 属性，读不到时按未禁用处理。 */
 function isDisabled(el: HTMLElement): boolean {
   return (el as HTMLElement & { disabled?: boolean }).disabled === true
+}
+
+/** 流式替换纯文本时，待展开的控件仍然留在原处。 */
+function removedElement(nodes: NodeList): boolean {
+  for (const node of nodes) if (node instanceof Element) return true
+  return false
 }
 
 /** sidebar.footer.action 槽位注入的 owner 面。 */
@@ -227,9 +226,6 @@ const HINT_STYLE: CSSProperties = {
  * @param ctx 客户端根上下文。
  */
 export function apply(ctx: ClientContext): void {
-  const timerService = ctx.get('timer') as TimerService | undefined
-  if (!timerService) return
-  const timer: TimerService = timerService
   const slots = ctx.slots
   const DOC: Document | null = typeof document !== 'undefined' ? document : null
 
@@ -239,123 +235,96 @@ export function apply(ctx: ClientContext): void {
   if (storedMode !== null) state.mode = storedMode
 
   let observer: MutationObserver | null = null
-  /** 待清理的延迟重试取消函数，触发后自动移除，避免长会话里不断堆积。 */
-  const retryDisposers = new Set<() => void>()
+  const CARD = '[data-chat-flow-kind="tool-call"]'
+  const CANDIDATE = '[aria-expanded="false"],' + CARD
+  const pending = new Set<HTMLElement>()
+  const hiddenCards = new Set<HTMLElement>()
+  const waiting = new Set<HTMLElement>()
+  let visibility: IntersectionObserver | null = null
+  let frame: number | null = null
 
-  /**
-   * 展开包含卡片的 turn-process 折叠组。
-   *
-   * next 把一次回合里的工具调用收进 turn-process 组，组内卡片带 hidden="until-found"，
-   * 不先点开组按钮，卡片不会现身。按卡片的 data-chat-turn 找到同一回合的组按钮。
-   * 旧版没有这一层，选择器匹配为空，天然无副作用。
-   */
-  function expandOwningTurnProcess(root: Element): void {
-    if (!DOC) return
-    const turn = root.getAttribute('data-chat-turn')
-    const selector = turn === null
-      ? '[data-chat-flow-kind="turn-process"] button[data-turn-process][aria-expanded="false"]'
-      : `[data-chat-flow-kind="turn-process"] button[data-turn-process="${CSS.escape(turn)}"][aria-expanded="false"]`
-    for (const el of DOC.querySelectorAll<HTMLElement>(selector)) {
-      if (isDisabled(el)) continue
-      try {
-        el.click()
-      } catch (error) {
-        console.warn('[dsh-tool-autoexpand] expand turn-process failed:', error)
+  /** 只处理过程组、工具活动和卡片折叠行，保留代码与输出的行数开关。 */
+  function collect(el: HTMLElement): void {
+    if (el.hasAttribute('data-turn-process-hidden') && el.matches(CARD)) hiddenCards.add(el)
+    if (el.getAttribute('aria-expanded') !== 'false') return
+    if (el.tagName === 'BUTTON') {
+      if (!el.matches('[data-turn-process],[data-process-activity]')) return
+    } else if (!el.closest(CARD)) return
+    if (!insideSkippedTool(el)) pending.add(el)
+  }
+
+  /** 观察器每次只检查新增子树，嵌套卡片挂载时再收集下一层。 */
+  function collectIn(scope: Element | Document): void {
+    if (scope instanceof HTMLElement && scope.matches(CANDIDATE)) collect(scope)
+    for (const el of scope.querySelectorAll<HTMLElement>(CANDIDATE)) collect(el)
+  }
+
+  function forget(el: HTMLElement): void {
+    if (waiting.delete(el)) visibility?.unobserve(el)
+  }
+
+  function expand(el: HTMLElement): void {
+    if (el.isConnected && !isDisabled(el) && el.getAttribute('aria-expanded') === 'false') el.click()
+  }
+
+  /** 大批量挂载时让浏览器判断距离，滚动过程中每个开关只处理一次。 */
+  function waitForView(el: HTMLElement): void {
+    visibility ??= new IntersectionObserver(entries => {
+      for (const { target, isIntersecting } of entries) {
+        if (!(target instanceof HTMLElement) || !waiting.has(target) || !isIntersecting) continue
+        forget(target)
+        expand(target)
+      }
+    }, VIEW_MARGIN)
+    waiting.add(el)
+    visibility.observe(el)
+  }
+
+  /** 分组内还有一层聊天流，轮次按钮位于外层。 */
+  function chatScope(el: HTMLElement): Element {
+    return el.closest('[data-chat-flow]:not([data-step-process-content]), #root') ?? el.ownerDocument.documentElement
+  }
+
+  /** 每个相关会话只查一次，按会话区分相同的轮次编号。 */
+  function collectHiddenTurns(): void {
+    const scopes = new Map<Element, Set<string>>()
+    for (const card of hiddenCards) {
+      const turn = card.dataset.chatTurn
+      if (!card.isConnected || turn === undefined) continue
+      const scope = chatScope(card)
+      const turns = scopes.get(scope)
+      if (turns) turns.add(turn)
+      else scopes.set(scope, new Set([turn]))
+    }
+    hiddenCards.clear()
+    for (const [scope, turns] of scopes) {
+      for (const button of scope.querySelectorAll<HTMLButtonElement>('button[data-turn-process][aria-expanded="false"]')) {
+        const turn = button.dataset.turnProcess
+        if (turn !== undefined && turns.has(turn) && chatScope(button) === scope) pending.add(button)
       }
     }
   }
 
-  /**
-   * 折叠按钮选择器：过程组抬头与命令／工具活动按钮。
-   *
-   * next 把它们都做成 aria-expanded 开合状态，默认折叠。
-   * 内层「… 其余 N 行」是真 button，不在选择器里，保持不动。
-   */
-  const COLLAPSED_SELECTOR = [
-    'button[data-turn-process][aria-expanded="false"]',
-    'button[data-process-activity][aria-expanded="false"]',
-  ].join(',')
-
-  /**
-   * 逐层补扫的时间点。
-   *
-   * PTC 模式下代码卡片点开后，嵌套的工具调用行才会挂载，点开嵌套行后参数行才会挂载，
-   * 一次点击展不开两层，所以在这些时间点各补一轮扫描。
-   */
-  const RETRY_DELAYS = [150, 400, 850]
-
-  /** 展开 scope 内所有处于折叠态的过程组抬头与活动按钮。 */
-  function expandCollapsedIn(scope: Element | Document): void {
-    const targets: HTMLElement[] = []
-    if (scope instanceof HTMLElement && scope.matches(COLLAPSED_SELECTOR)) {
-      targets.push(scope)
+  /** 宿主先恢复阅读位置，少量新增工具与嵌套卡片仍在同一帧展开。 */
+  function expandPending(): void {
+    frame = null
+    if (hiddenCards.size > 0) collectHiddenTurns()
+    const bulk = pending.size > 20 && typeof IntersectionObserver !== 'undefined'
+    for (const el of pending) {
+      if (!el.isConnected || isDisabled(el) || el.getAttribute('aria-expanded') !== 'false') continue
+      if (bulk && el.closest('[data-chat-flow]')) waitForView(el)
+      else expand(el)
     }
-    for (const el of scope.querySelectorAll<HTMLElement>(COLLAPSED_SELECTOR)) {
-      targets.push(el)
-    }
-    for (const el of targets) {
-      if (isDisabled(el)) continue
-      // 读取类工具卡默认保持收起，避免整页原文直接铺开。
-      if (insideSkippedTool(el)) continue
-      try {
-        el.click()
-      } catch (error) {
-        console.warn('[dsh-tool-autoexpand] expand collapsed element failed:', error)
-      }
-    }
+    pending.clear()
+  }
+
+  function scheduleExpansion(): void {
+    if (frame !== null || pending.size + hiddenCards.size === 0) return
+    frame = requestAnimationFrame(expandPending)
   }
 
   /**
-   * 排一次延迟重试，触发后自动从待清理集合移除。
-   * @param run 延迟执行的回调。
-   * @param delayMs 延迟毫秒数。
-   */
-  function retryLater(run: () => void, delayMs: number): void {
-    let dispose: () => void = () => {}
-    dispose = timer.timeout(() => {
-      retryDisposers.delete(dispose)
-      run()
-    }, delayMs)
-    retryDisposers.add(dispose)
-  }
-
-  /** 展开后按固定间隔补几轮，等折叠行逐层渲染完成。 */
-  function expandCollapsedInWithRetries(scope: Element): void {
-    expandCollapsedIn(scope)
-    for (const delay of RETRY_DELAYS) retryLater(() => expandCollapsedIn(scope), delay)
-  }
-
-  /**
-   * 只展开工具调用卡片的顶层折叠行。
-   * 顶层行是带 aria-expanded="false" 的非 <button> 元素：DisclosureRow 渲染 role=button 的 <div data-disclosure-row>，
-   * bash 变体渲染 <div data-variant="bash" role="button">。
-   * 内层「… 其余 N 行」/「收起」是真 <button>，跳过所有 <button> 就能让卡片的行数折叠保持原样。
-   */
-  function expandCard(root: Element): void {
-    if (!(root instanceof HTMLElement)) return
-    // 先点开外层的过程组，卡片才会从 hidden 状态现身。
-    expandOwningTurnProcess(root)
-    for (const el of root.querySelectorAll<HTMLElement>('[aria-expanded="false"]')) {
-      if (el.tagName === 'BUTTON') continue // 内层「展开其余 N 行」开关，跳过
-      if (isDisabled(el)) continue
-      // 读取类工具卡与其嵌套子调用默认不展开。
-      if (insideSkippedTool(el)) continue
-      try {
-        el.click()
-      } catch (error) {
-        console.warn('[dsh-tool-autoexpand] click failed:', error)
-      }
-    }
-  }
-
-  /** 展开后按固定间隔补几轮，等卡片内部的嵌套折叠行逐层渲染完成。 */
-  function expandCardWithRetries(root: Element): void {
-    expandCard(root)
-    for (const delay of RETRY_DELAYS) retryLater(() => expandCard(root), delay)
-  }
-
-  /**
-   * 只折叠工具调用卡片的顶层折叠行，与 expandCard 对称。
+   * 只折叠工具调用卡片的顶层折叠行。
    * 点击每个 aria-expanded="true" 且非 <button> 的元素；内层行数折叠是真 <button>，会被跳过，
    * 卡片只收回到摘要行，不会缩进嵌套的行数块。
    */
@@ -367,7 +336,7 @@ export function apply(ctx: ClientContext): void {
       try {
         el.click()
       } catch (error) {
-        console.warn('[dsh-tool-autoexpand] collapse click failed:', error)
+        console.warn('[dsh-tool-autoexpand] 收起工具卡失败', error)
       }
     }
   }
@@ -378,68 +347,57 @@ export function apply(ctx: ClientContext): void {
     for (const root of DOC.querySelectorAll('[data-chat-flow-kind="tool-call"]')) collapseCard(root)
   }
 
-  /** 展开页面上所有已存在的工具调用卡片，开关切到展开档时调用。 */
-  function expandAll(): void {
-    if (!DOC) return
-    expandCollapsedIn(DOC)
-    for (const root of DOC.querySelectorAll('[data-chat-flow-kind="tool-call"]')) expandCard(root)
-  }
-
-  /** 停止观察器并取消所有待触发的重试。 */
+  /** 离开展开档时释放待处理节点。 */
   function stop(): void {
-    if (observer) {
-      try {
-        observer.disconnect()
-      } catch {}
-      observer = null
-    }
-    for (const dispose of retryDisposers) {
-      try {
-        dispose()
-      } catch {}
-    }
-    retryDisposers.clear()
+    observer?.disconnect()
+    observer = null
+    visibility?.disconnect()
+    visibility = null
+    waiting.clear()
+    if (frame !== null) cancelAnimationFrame(frame)
+    frame = null
+    pending.clear()
+    hiddenCards.clear()
   }
 
-  /** 观察根节点，选择 #root 以便覆盖整个会话流。 */
-  function rootTarget(): Element | null {
-    if (!DOC) return null
-    return DOC.querySelector('#root') ?? DOC.documentElement
-  }
-
-  /** 启动观察器，处理此后新插入的工具调用卡片。 */
+  /** 切换档位时收集已有卡片，后续新增卡片按帧合并。 */
   function start(): void {
     if (!DOC || observer) return
-    const target = rootTarget()
-    if (!target) return
-    observer = new MutationObserver((mutations) => {
-      // 一次回调可能插入整棵子树，先归并节点再统一处理，避免同一张卡片被重复排队。
-      const added = new Set<Element>()
+    observer = new MutationObserver(mutations => {
+      let removed = false
       for (const mutation of mutations) {
+        if (mutation.type === 'attributes') {
+          const el = mutation.target
+          if (!(el instanceof HTMLElement)) continue
+          // 只补上刚有开关或刚解除禁用的控件，保留用户手动收起的卡片。
+          if (mutation.attributeName === 'aria-expanded' && mutation.oldValue !== null) {
+            // 同值重写保留等待位置，同批次内真正收起的记录仍会取消展开。
+            if (mutation.oldValue === 'false' && el.getAttribute('aria-expanded') === 'false') continue
+            forget(el)
+            pending.delete(el)
+            continue
+          }
+          if (!isDisabled(el)) collect(el)
+          continue
+        }
+        if (!removed && waiting.size > 0 && mutation.removedNodes.length > 0) removed = removedElement(mutation.removedNodes)
         for (const node of mutation.addedNodes) {
-          if (node instanceof Element) added.add(node)
+          if (node instanceof Element) collectIn(node)
         }
       }
-      if (added.size === 0) return
-      const cards = new Set<Element>()
-      for (const node of added) {
-        expandCollapsedInWithRetries(node)
-        if (node.matches('[data-chat-flow-kind="tool-call"]')) cards.add(node)
-        for (const card of node.querySelectorAll('[data-chat-flow-kind="tool-call"]')) cards.add(card)
-        // 嵌套的工具调用行在卡片内部后渲染，新增节点自身不是卡片，得向上找最近的卡片祖先。
-        const owner = node.closest('[data-chat-flow-kind="tool-call"]')
-        if (owner) cards.add(owner)
+      if (removed) {
+        for (const el of waiting) if (!el.isConnected) forget(el)
       }
-      for (const card of cards) expandCardWithRetries(card)
+      scheduleExpansion()
     })
-    observer.observe(target, { childList: true, subtree: true })
+    observer.observe(DOC.querySelector('#root') ?? DOC.documentElement, {
+      childList: true, subtree: true, attributeFilter: ['disabled', 'aria-expanded'], attributeOldValue: true,
+    })
+    collectIn(DOC)
+    scheduleExpansion()
   }
 
-  /**
-   * localStorage 可能抛错，隐私模式或禁用存储时静默降级。
-   * 档位用字符串 '0'/'1'/'2'/'3' 存储；旧版只有 '1' 开/展开 与 '0' 关/折叠。
-   * 兼容映射：旧 '1' -> 展开档 1；旧 '0' -> 不干预档 0，语义收敛到中性默认档。
-   */
+  /** 读取四档开关，旧版 1 对应展开，0 对应不干预。 */
   function readStoredMode(): Mode | null {
     const storage = DOC?.defaultView?.localStorage
     if (!storage) return null
@@ -447,19 +405,19 @@ export function apply(ctx: ClientContext): void {
       const value = storage.getItem(STORE_KEY)
       if (value === '0' || value === '1' || value === '2' || value === '3') return Number(value) as Mode
     } catch (error) {
-      console.warn('[dsh-tool-autoexpand] restore toggle mode failed:', error)
+      console.warn('[dsh-tool-autoexpand] 读取展开档位失败', error)
     }
     return null
   }
 
-  /** 持久化档位，存储不可用时静默降级。 */
+  /** 在当前浏览器保存档位。 */
   function writeStoredMode(mode: Mode): void {
     const storage = DOC?.defaultView?.localStorage
     if (!storage) return
     try {
       storage.setItem(STORE_KEY, String(mode))
     } catch (error) {
-      console.warn('[dsh-tool-autoexpand] save toggle mode failed:', error)
+      console.warn('[dsh-tool-autoexpand] 保存展开档位失败', error)
     }
   }
 
@@ -470,7 +428,6 @@ export function apply(ctx: ClientContext): void {
   function applyMode(mode: Mode): void {
     if (mode === 1) {
       start()
-      expandAll()
     } else if (mode === 3) {
       stop()
       collapseAll()
@@ -522,8 +479,7 @@ export function apply(ctx: ClientContext): void {
       return typeof dispose === 'function' ? dispose : undefined
     }, [])
 
-    // 侧栏底部是行方向 flex 容器，本卡要占满整行，得把容器改成纵向排列。
-    // 原先靠 CSS 的 :has() 选择器，这里直接改容器内联样式，卸载时还原。
+    // 侧栏底部改为纵向排列，让开关占满整行，卸载时还原。
     useEffect(() => {
       const el = ref.current
       if (!el) return
